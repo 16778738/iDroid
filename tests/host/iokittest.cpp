@@ -102,16 +102,18 @@ static bool g_test_mac = false;
 static bool g_test_tv = false;
 static bool g_test_homeview = false;
 
+static identity::Identity g_test_identity;
+static bool g_test_model_overridden = false;
+
 namespace identity {
 unsigned display_scale() { return 2; }
 bool mac() { return g_test_mac; }
 bool homeview() { return g_test_homeview; }
 bool tv() { return g_test_tv || homeview(); }
 bool phone() { return !g_test_mac && !tv(); }
-const Identity& get() {
-  static Identity i;
-  return i;
-}
+bool ios() { return !g_test_mac && !tv(); }
+bool model_overridden() { return g_test_model_overridden; }
+const Identity& get() { return g_test_identity; }
 }  // namespace identity
 
 namespace proc {
@@ -3423,6 +3425,47 @@ int main() {
                propXml(pedNode, "IOPlatformSerialNumber"), wantSerialXml);
     }
     device_id::reset_for_test();
+  }
+
+  // --device-model override updates platform, device-tree root, and product model identifier properties.
+  {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+      int cfails = 0;
+      g_test_mac = false;
+      g_test_model_overridden = true;
+      snprintf(g_test_identity.machine, sizeof g_test_identity.machine, "iPhone16,2");
+      iokit::set_serial("");
+
+      std::string match;
+      putCStr(match, "<dict><key>IONameMatch</key><string>product</string></dict>");
+      const uint64_t prodNode = ask_port(2873, mig::Kobj::kIoMain, 0, match);
+      const std::string wantModel("iPhone16,2\0", 11);
+      const std::string wantCompat("D27AP\0iPhone16,2\0AppleARM\0", 26);
+      auto check_b = [&](const char* label, uint32_t node, const char* key, const std::string& want) {
+        if (propBytes(node, key) != want) {
+          printf("FAIL device-model %s (%s)\n", label, key);
+          ++cfails;
+        }
+      };
+      if (prodNode == ~0ull) {
+        printf("FAIL device-model find product\n");
+        ++cfails;
+      } else {
+        check_b("product", static_cast<uint32_t>(prodNode), "sub-product-type", wantModel);
+        check_b("product", static_cast<uint32_t>(prodNode), "fdr-product-type", wantModel);
+      }
+      for (auto [label, node] : {std::pair<const char*, uint32_t>{"ped", pedNode}, {"arm", armNode}}) {
+        check_b(label, node, "model", wantModel);
+        check_b(label, node, "compatible", wantCompat);
+      }
+      fflush(stdout);
+      _exit(cfails ? 1 : 0);
+    }
+    int status = 0;
+    expect("device-model override updates registry",
+           child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
   }
 
   // IOSurfaceRoot selector 0 surface_props() parsing of IOSurfacePlaneExtendedPixelsOn*.

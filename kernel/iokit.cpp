@@ -1433,6 +1433,35 @@ void configure_platform() {
       }
     }
   }
+
+  if (identity::model_overridden()) {
+    const auto& id = identity::get();
+    Value model_data;
+    model_data.t = Value::kData;
+    model_data.s = std::string(id.machine);
+    model_data.s.push_back('\0');
+    Value compat_data;
+    compat_data.t = Value::kData;
+    compat_data.s = std::string(id.board);
+    compat_data.s.push_back('\0');
+    compat_data.s += id.machine;
+    compat_data.s.push_back('\0');
+    compat_data.s += "AppleARM";
+    compat_data.s.push_back('\0');
+    if (platform >= 0) {
+      set_prop(g_nodes[platform].props, "model", model_data);
+      set_prop(g_nodes[platform].props, "compatible", compat_data);
+    }
+    if (g_dt_root >= 0) {
+      set_prop(g_nodes[g_dt_root].props, "model", model_data);
+      set_prop(g_nodes[g_dt_root].props, "compatible", compat_data);
+    }
+    for (auto& n : g_nodes) {
+      if (n.name != "product") continue;
+      set_prop(n.props, "sub-product-type", model_data);
+      set_prop(n.props, "fdr-product-type", model_data);
+    }
+  }
 }
 
 void load() {
