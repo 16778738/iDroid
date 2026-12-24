@@ -1276,6 +1276,51 @@ test('a release\'s failed closing keeps its label, and a retry for that release 
     assert.deepEqual(h.labels(), ['bug', 'triage:fixed']);
 });
 
+test('a third answer quoting pending log text still counts toward the round limit', async t => {
+    const comments = [triageComment('a'), triageComment('b')];
+    const h = harness(t, { comments });
+    const snapshot = await h.prepare();
+    const text = 'The log shows `state:pending --> ready`.';
+    await h.publish(answer({ confidence: 'medium', comment: text }));
+    assert.ok(comments.at(-1).body.includes(text));
+    assert.ok(comments.at(-1).body.includes(marker(snapshot.input_id)));
+    comments.push(comment('reporter', 'The freeze still happens.'));
+    const next = await h.discover({ ISSUE_NUMBER: '1700' });
+    assert.deepEqual(next.issues, []);
+    assert.match(next.skipped[0].reason, /3 times/);
+});
+
+for (const mode of ['regular', 'release']) {
+    test(`a failed third closing leaves the last round available for a ${mode} retry`, async t => {
+        const comments = ['a', 'b'].map(id => triageComment(id, { created_at: RELEASE_TRIAGED }));
+        const release = mode === 'release';
+        const h = release ? releaseHarness(t, { comments }) : harness(t, { comments });
+        const env = release ? { RELEASE_TAG: 'v0.7.1' } : {};
+        const result = release ? FIXED : answer();
+        const snapshot = await h.prepare(env);
+        h.state.closeError = Object.assign(new Error('GraphQL is down'), { status: 502 });
+        await assert.rejects(h.publish(result, env), /GraphQL is down/);
+        assert.equal(h.live().state, 'open');
+        const pending = comments.at(-1);
+        assert.ok(pending.body.includes(marker(snapshot.input_id, 'pending')));
+
+        if (!release) {
+            await h.markError();
+            assert.deepEqual(h.labels(), ['bug', 'triage:error']);
+        }
+        h.state.closeError = null;
+        assert.deepEqual((await h.discover(release ? env : { ISSUE_NUMBER: '1700' })).issues, [1700]);
+        await h.prepare(release ? env : { RETRY_ERROR: 'true' });
+        await h.publish(result, env);
+        assert.equal(h.state.posts.length, 1);
+        assert.equal(h.state.closes.length, 1);
+        assert.ok(pending.body.includes(marker(snapshot.input_id, 'closed')));
+        // Check the completed round limit independently of the closed-issue guard.
+        const open = harness(t, { comments, event: { action: 'opened' } });
+        assert.match((await open.discover()).skipped[0].reason, /3 times/);
+    });
+}
+
 test('the stale rule reopens on a reply what triage would not take up: three rounds', async t => {
     const three = [1, 2, 3].map(n => triageComment(String(n), { created_at: `2026-12-01T0${n}:00:00Z` }));
     const h = staleHarness(t, { comments: three });
