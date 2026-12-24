@@ -66,6 +66,7 @@ EXPECTED_HOST_ORDER = [
     "framepacetest",
     "swapimagestest",
     "peerwatchtest",
+    "objectlisttest",
     "keventidletest",
     "signalkevtest",
     "keventdeletetest",
