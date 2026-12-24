@@ -148,6 +148,12 @@ function pendingTriage(comments, id, env) {
     return triageComments(comments, env).find(comment => comment.body.includes(marker(id, 'pending')));
 }
 
+function logPrefix(filename) {
+    if (filename === 'ikernel.log') return /^ikernel:\s+\S/;
+    if (filename === 'gpu-probe.log') return /^(gpu-host|libidroid_vulkan):\s+\S/;
+    return null;
+}
+
 // LogShare.excerpt emits up to 100 lines per section. A heading or one quoted error
 // on its own is too little to distinguish an excerpt from a description.
 function containsLogs(body) {
@@ -157,9 +163,7 @@ function containsLogs(body) {
     for (const line of body.split(/\r?\n/)) {
         const text = line.trim();
         if (text.startsWith('--- ')) {
-            if (text === '--- ikernel.log ---') prefix = /^ikernel:\s+\S/;
-            else if (text === '--- gpu-probe.log ---') prefix = /^(gpu-host|libidroid_vulkan):\s+\S/;
-            else prefix = null;
+            prefix = logPrefix(/^--- (\S+) ---$/.exec(text)?.[1]);
             remaining = 100;
             matches = 0;
         } else if (prefix && remaining > 0) {
@@ -177,9 +181,39 @@ function rawKernelLog(text) {
     return lines.length === 3 && lines.every(line => /^ikernel:\s+\S/.test(line));
 }
 
+// Reporters also put a filename on its own line just above a fenced excerpt.
+// Only count diagnostics inside the same complete block.
+function fencedLog(text) {
+    let fence, prefix, remaining, matches;
+    for (const line of (text ?? '').split(/\r?\n/)) {
+        const content = line.trim();
+        const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+        if (fence) {
+            if (marker && marker[1].startsWith(fence) && /^[ \t]*$/.test(marker[2])) {
+                if (remaining >= 0 && matches >= 2) return true;
+                fence = prefix = null;
+            } else if (--remaining >= 0 && prefix?.test(content)) {
+                matches++;
+            }
+        } else if (marker && (marker[1][0] === '~' || !marker[2].includes('`'))) {
+            fence = marker[1];
+            remaining = 100;
+            matches = 0;
+        } else if (content) {
+            const heading = /^`([^`]+)`(?:\s+\(tail(?:, [^()]+)?\))?$/.exec(content);
+            prefix = logPrefix(heading?.[1]);
+        }
+    }
+    return false;
+}
+
 function hasLogs(issue, comments) {
-    return containsLogs(issue.body) || rawKernelLog(parseFields(issue.body).logs)
-        || authorComments(issue, comments).some(comment => containsLogs(comment.body) || rawKernelLog(comment.body));
+    if (containsLogs(issue.body)) return true;
+    const logs = fieldValue(issue.body, FIELDS.logs);
+    // Only the fenced check needs to see a closing delimiter beyond the snapshot limit.
+    return rawKernelLog(clip(logs, MAX_COMMENT_CONTEXT)) || fencedLog(logs)
+        || authorComments(issue, comments).some(comment =>
+            containsLogs(comment.body) || rawKernelLog(comment.body) || fencedLog(comment.body));
 }
 
 // Separate uploads often arrive alphabetically, putting ikernel.log and
@@ -200,13 +234,18 @@ function attachments(issue, comments) {
     return unique.sort((a, b) => attachmentPriority(a) - attachmentPriority(b)).slice(0, MAX_ATTACHMENTS);
 }
 
+function fieldValue(body, heading) {
+    const escaped = heading.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const match = new RegExp(`^###[ \\t]*${escaped}[ \\t]*$([\\s\\S]*?)(?=^###\\s|(?![\\s\\S]))`, 'm').exec(body || '');
+    const value = match ? match[1].trim() : '';
+    return value && value !== '_No response_' ? value : null;
+}
+
 function parseFields(body) {
     const fields = {};
     for (const [key, heading] of Object.entries(FIELDS)) {
-        const escaped = heading.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const match = new RegExp(`^###[ \\t]*${escaped}[ \\t]*$([\\s\\S]*?)(?=^###\\s|(?![\\s\\S]))`, 'm').exec(body || '');
-        const value = match ? match[1].trim() : '';
-        fields[key] = value && value !== '_No response_' ? clip(value, MAX_COMMENT_CONTEXT) : null;
+        const value = fieldValue(body, heading);
+        fields[key] = value ? clip(value, MAX_COMMENT_CONTEXT) : null;
     }
     return fields;
 }

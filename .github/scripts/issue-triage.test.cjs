@@ -944,6 +944,67 @@ test('Logs as text counts in the report and in reporter replies without an attac
     assert.deepEqual((await other.discover()).noLogs, [1700]);
 });
 
+test('named fenced excerpts count in Logs and reporter replies', async t => {
+    const kernel = '`ikernel.log` (tail, last boot)\n\n```\n  detail\nikernel: one\nikernel: two\n```';
+    const gpu = '`gpu-probe.log`\r\n\r\n```\r\nother: detail\r\ngpu-host: one\r\nlibidroid_vulkan: two\r\n```';
+    const event = { action: 'opened' };
+    for (const logs of [
+        kernel, gpu, '`other.log`\n```\nother: detail\n```\n\n' + kernel,
+        '```js\nexample\n```\n' + kernel,
+        kernel.replace('  detail', 'detail\n'.repeat(97) + 'detail'),
+        kernel.replace('```', '````text extra') + '`',
+        kernel.replace('```', '~~~log').replace('```', '~~~~'),
+    ]) {
+        const h = harness(t, { issueOverrides: { body: FORM(logs) }, event });
+        assert.deepEqual((await h.discover()).issues, [1700]);
+    }
+    for (const user of ['reporter', 'someone']) {
+        const h = harness(t, { issueOverrides: { body: NO_LOGS_BODY }, comments: [comment(user, gpu)], event });
+        const result = await h.discover();
+        assert.deepEqual(user === 'reporter' ? result.issues : result.noLogs, [1700]);
+    }
+});
+
+test('discovery sees the closing fence beyond the snapshot field limit', async t => {
+    const line = 'ikernel: display: presenting framebuffer 1170x2532, format BGRA8, stride 4736, surface id 42\n';
+    const logs = '`ikernel.log`\n```\n' + line.repeat(90) + '```';
+    assert.ok(logs.length - 3 > 8000);
+    const event = { action: 'opened' };
+    const body = FORM(logs) + '\n\n### Extra notes\n' + 'detail\n'.repeat(2000);
+    const h = harness(t, { issueOverrides: { body }, event });
+    assert.deepEqual((await h.discover()).issues, [1700]);
+    const snapshot = await h.prepare();
+    assert.equal(snapshot.has_logs, true);
+    assert.equal(snapshot.fields.logs, logs.slice(0, 8000) + `\n[… ${logs.length - 8000} more characters]`);
+    assert.equal(snapshot.issue.body, body.slice(0, 20000) + `\n[… ${body.length - 20000} more characters]`);
+
+    for (const invalid of [
+        logs.slice(0, -3), logs.slice(0, -3) + '### Extra notes\n```',
+        logs.replace(line.repeat(90), line.repeat(101)), '### Extra notes\n' + logs,
+        'ikernel: ' + 'x'.repeat(8000) + '\nikernel: two\nikernel: three',
+    ]) {
+        const report = harness(t, { issueOverrides: { body: FORM(invalid) }, event });
+        assert.deepEqual((await report.discover()).noLogs, [1700]);
+    }
+});
+
+test('named excerpts require two matching lines in one bounded, closed fence', async t => {
+    const block = '`ikernel.log`\n```\nikernel: one\nikernel: two\n```';
+    for (const logs of [
+        '### Extra notes\n' + block, 'I saw ' + block, block.replace(/^/gm, '> '),
+        block.replace('ikernel.log', 'other.log'), block.replace('ikernel.log', 'gpu-probe.log'),
+        block.replace('```\n', ''), block.slice(0, -3), block.replace('```', '~~~'),
+        block.replace('ikernel: two', ''), block.replace('ikernel: two', '```\nikernel: two'),
+        block.replace('ikernel: two', '````\nikernel: two\n```\nother'),
+        block.replace('```', '````'), block.replace('```', '```log`invalid'),
+        block + ' trailing text', block.slice(0, -3) + 'detail\n'.repeat(99) + '```',
+        block.replace('ikernel: two', 'detail\n'.repeat(99) + 'ikernel: two'),
+    ]) {
+        const h = harness(t, { issueOverrides: { body: FORM(logs) }, event: { action: 'opened' } });
+        assert.deepEqual((await h.discover()).noLogs, [1700], logs);
+    }
+});
+
 test('a raw kernel log can start the Logs field or a reporter reply', async t => {
     const raw = 'ikernel: cpu_topo: 8 CPUs\r\nikernel: torch: flash present\r\nikernel: battery: 15%';
     const event = { action: 'opened' };
