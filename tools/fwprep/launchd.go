@@ -1036,6 +1036,10 @@ func jobCmd(args []string) (result error) {
 		if err := pruneLaunchdCache(*root); err != nil {
 			return err
 		}
+		// Best-effort recovery: a scan error must not block the remaining boot jobs.
+		if err := quarantineZeroedContainerDBs(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot check container databases: %v\n", err)
+		}
 		return refreshSoftPacga(*root, pacgaProbe)
 	}
 	// macOS has its own offline launchd pruning (pruneMacLaunchd) and no iOS guest daemons,
@@ -1204,6 +1208,11 @@ func jobCmd(args []string) (result error) {
 	}
 	// The app runs this before every boot.
 	clearSetAside(*root)
+	// Best-effort recovery: a scan error must not fail `fwprep job` (which disables
+	// CarPlay in GuestFiles.java) or hold back poster quarantine.
+	if err := quarantineZeroedContainerDBs(*root); err != nil {
+		fmt.Fprintf(os.Stderr, "fwprep: cannot check container databases: %v\n", err)
+	}
 	// Last: a failure here must not hold the other jobs back.
 	return quarantineBrokenPosters(*root)
 }
