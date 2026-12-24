@@ -2368,7 +2368,7 @@ int main() {
       {"children", Val::arrOf({})},
   });
   // The APFS layers on the partition, as fwprep builds a Mac's: scheme, synthesized disk1,
-  // container, one Data volume.
+  // container, System volume (with legacy unmounted snapshot stub) and Data volume.
   auto apfs_node = [](const char* cls, uint64_t id, Val props, Val kids) {
     return Val::dictOf({{"name", Val(cls)}, {"class", Val(cls)}, {"chain", Val::arrOf({Val(cls), Val("IOService")})},
                         {"id", Val(id)}, {"planes", Val(1)}, {"props", props}, {"children", kids}});
@@ -2376,6 +2376,11 @@ int main() {
   Val apfsScheme = apfs_node("AppleAPFSContainerScheme", 40, Val::dictOf({}), Val::arrOf({
       apfs_node("AppleAPFSMedia", 41, Val::dictOf({{"BSD Name", Val("disk1")}, {"Whole", Val(true)}}), Val::arrOf({
           apfs_node("AppleAPFSContainer", 42, Val::dictOf({}), Val::arrOf({
+              apfs_node("AppleAPFSVolume", 44, Val::dictOf({{"BSD Name", Val("disk1s1")},
+                                                            {"RoleValue", Val(uint64_t{0x1})},
+                                                            {"UUID", Val("DAC03225-0000-4000-8000-00000000DA74")}}),
+                        Val::arrOf({apfs_node("AppleAPFSSnapshot", 45, Val::dictOf({{"BSD Name", Val("disk1s1s1")}}),
+                                              Val::arrOf({}))})),
               apfs_node("AppleAPFSVolume", 43, Val::dictOf({{"BSD Name", Val("disk1s2")}, {"RoleValue", Val(uint64_t{0x40})}}),
                         Val::arrOf({}))}))}))}));
   // Legacy physical disk fixture without an IOBlockStorageDevice wrapper: size_disk()
@@ -2517,6 +2522,79 @@ int main() {
     }
     int status = 0;
     expect("island product", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
+  // macOS boot APFS volume group: size_disk() backfills matching VolGroupUUID on legacy
+  // registries' System (0x1) and Data (0x40) volumes and drops any unmounted snapshot stub.
+  {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+      g_test_mac = true;
+      auto find_bsd = [](const char* bsd) {
+        std::string m;
+        putCStr(m, (std::string("<dict><key>BSD Name</key><string>") + bsd + "</string></dict>").c_str());
+        return ask_port(2873, mig::Kobj::kIoMain, 0, m);
+      };
+      const uint64_t sys_vol = find_bsd("disk1s1");
+      const uint64_t data_vol = find_bsd("disk1s2");
+      const uint64_t snap = find_bsd("disk1s1s1");
+      std::string snap_cls_match;
+      putCStr(snap_cls_match, "<dict><key>IOProviderClass</key><string>AppleAPFSSnapshot</string></dict>");
+      const uint64_t snap_by_cls = ask_port(2873, mig::Kobj::kIoMain, 0, snap_cls_match);
+      expect("mac APFS System volume matched", sys_vol != ~0ull, 1);
+      expect("mac APFS Data volume matched", data_vol != ~0ull, 1);
+      expect("mac APFS unmounted snapshot stub removed", snap == ~0ull && snap_by_cls == ~0ull, 1);
+      const std::string want_vg("DAC03225-0000-4000-8000-00000000DA74\0", 37);
+      for (auto [label, vol] : {std::pair<const char*, uint64_t>{"System", sys_vol}, {"Data", data_vol}}) {
+        if (vol == ~0ull) continue;
+        std::string ask_key, reply;
+        putCStr(ask_key, "VolGroupUUID");
+        put32(ask_key, 64);
+        expect(label, ask(2812, static_cast<uint32_t>(vol), ask_key, &reply), 0);
+        if (reply.size() < 4 + want_vg.size() || u32At(reply, 0) != want_vg.size() ||
+            reply.substr(4, want_vg.size()) != want_vg) {
+          printf("FAIL mac VolGroupUUID on %s\n", label);
+          ++failures;
+        }
+      }
+      // AppleAPFSContainer selector 44 returns 0-based volume indices for a VolGroupUUID.
+      std::string cont_match;
+      putCStr(cont_match, "<dict><key>IOProviderClass</key><string>AppleAPFSContainer</string></dict>");
+      const uint64_t cont = ask_port(2873, mig::Kobj::kIoMain, 0, cont_match);
+      const uint64_t cont_conn = cont == ~0ull ? ~0ull : ask_port(2862, mig::Kobj::kIoObject, cont, std::string(4, 0));
+      expect("open AppleAPFSContainer", cont_conn != ~0ull, 1);
+      if (cont_conn != ~0ull) {
+        constexpr int32_t bad_arg = static_cast<int32_t>(0xe00002c2);
+        constexpr int32_t not_found = static_cast<int32_t>(0xe00002f0);
+        const uint8_t req[17] = {
+          0xda, 0xc0, 0x32, 0x25, 0x00, 0x00, 0x40, 0x00,
+          0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0xda, 0x74, 100
+        };
+        const auto r = call_method(cont_conn, 44, {}, req, sizeof req, 108);
+        expect("selector 44 VolGroupUUID lookup succeeds", r.ret, 0);
+        const bool ok_body = r.payload.size() >= 4 + 108 &&
+                             u32At(std::string(r.payload.begin(), r.payload.end()), 0) == 108 &&
+                             r.payload[4 + 0] == 2 && r.payload[4 + 8] == 0 && r.payload[4 + 9] == 1;
+        expect("selector 44 returns System(0) and Data(1)", ok_body, 1);
+        uint8_t capped_req[17];
+        memcpy(capped_req, req, sizeof req);
+        capped_req[16] = 1;
+        const auto rc = call_method(cont_conn, 44, {}, capped_req, sizeof capped_req, 108);
+        expect("selector 44 respects max_count=1",
+               rc.ret == 0 && rc.payload.size() >= 4 + 108 && rc.payload[4 + 0] == 1 && rc.payload[4 + 8] == 0, 1);
+        const uint8_t unknown[17] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 100};
+        expect("selector 44 unknown VolGroupUUID -> NotFound",
+               call_method(cont_conn, 44, {}, unknown, sizeof unknown, 108).ret, not_found);
+        expect("selector 44 short input -> BadArgument",
+               call_method(cont_conn, 44, {}, req, 16, 108).ret, bad_arg);
+        expect("selector 44 short output -> BadArgument",
+               call_method(cont_conn, 44, {}, req, sizeof req, 107).ret, bad_arg);
+      }
+      fflush(stdout);
+      _exit(failures ? 1 : 0);
+    }
+    int status = 0;
+    expect("mac APFS volume group", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
   }
 
   // SpringBoard can query the firmware shape before any IOKit request.
